@@ -1,0 +1,884 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+#include <time.h>
+
+// ================= WIFI CREDENTIALS =================
+const char* ssid     = "AI";
+const char* password = "Sky12345";
+
+// Bangladesh Timezone (UTC +6:00 = 21600 sec) for NTP Backup/Sync
+const long gmtOffset_sec = 6 * 3600;
+const int daylightOffset_sec = 0;
+
+// ================= PIN DEFINITIONS ==================
+#define PUMP1_PIN      32  // Agriculture Water Pump (IN1)
+#define PUMP2_PIN      33  // Cat/Dog Water Pump (IN2)
+#define SOIL_PIN       34  // Soil Moisture Analog (AO)
+#define FLAME_PIN      16  // Flame Sensor Digital (DO - Active LOW)
+#define BUZZER_PIN     25  // Fire Alarm Buzzer
+#define SERVO1_PIN     18  // Cat/Dog Feeder Servo
+#define SERVO2_PIN     19  // Fish Feeder Servo
+
+#define RELAY_ACTIVE_LOW true 
+
+// ================= OBJECTS & RTOS ===================
+WebServer server(80);
+RTC_DS3231 rtc3231;
+RTC_DS1307 rtc1307;
+LiquidCrystal_I2C lcd(0x27, 16, 2); // Display blank থাকলে 0x3F দিবে
+Servo servoPet;
+Servo servoFish;
+Preferences prefs;
+
+SemaphoreHandle_t dataMutex;
+SemaphoreHandle_t i2cMutex;
+TaskHandle_t TaskHardwareHandle;
+TaskHandle_t TaskWebLCDHandle;
+
+// RTC Type: 0 = None (Use NTP/Internal Clock), 1 = DS3231, 2 = DS1307
+volatile int rtcType = 0;
+volatile bool ntpSynced = false;
+
+// ================= SHARED SYSTEM VARIABLES ==========
+int soilDryVal = 3200; 
+int soilWetVal = 1200; 
+volatile int soilPercent = 0;
+
+// Saved Settings (Flash Memory)
+volatile int soilMinPct = 30;
+volatile int soilMaxPct = 80;
+volatile int petHour = 8;
+volatile int petMin = 0;
+volatile int petServoCycles = 2;
+volatile int fishHour = 9;
+volatile int fishMin = 0;
+volatile int fishServoCycles = 1;
+volatile int pump2DurationSec = 5;
+
+// Runtime States & Command Flags
+volatile bool pump1State = false;
+volatile bool pump2State = false;
+volatile bool flameDetected = false;
+volatile bool buzzerMuted = false;
+
+volatile bool triggerPetFeedNow = false;
+volatile bool triggerPetWaterNow = false;
+volatile bool triggerFishFeedNow = false;
+
+volatile int lastPetFedDay = -1;
+volatile int lastFishFedDay = -1;
+unsigned long pump2StopTime = 0;
+
+// Cached 12-Hour Time
+char currentTime12Str[16] = "12:00:00 AM";
+char currentTimeLcdStr[12] = "12:00:00AM";
+char currentDateStr[16] = "04/12/2026";
+
+// ================= HELPER FUNCTIONS =================
+void setRelay(int pin, bool state) {
+  if (RELAY_ACTIVE_LOW) {
+    digitalWrite(pin, state ? LOW : HIGH);
+  } else {
+    digitalWrite(pin, state ? HIGH : LOW);
+  }
+}
+
+void format12HourTime(int h24, int m, int s, char* webBuf, char* lcdBuf) {
+  const char* ampm = (h24 >= 12) ? "PM" : "AM";
+  int h12 = h24 % 12;
+  if (h12 == 0) h12 = 12;
+  sprintf(webBuf, "%02d:%02d:%02d %s", h12, m, s, ampm);
+  sprintf(lcdBuf, "%02d:%02d:%02d%s", h12, m, s, ampm);
+}
+
+void format12HourShort(int h24, int m, char* buf) {
+  const char* ampm = (h24 >= 12) ? "PM" : "AM";
+  int h12 = h24 % 12;
+  if (h12 == 0) h12 = 12;
+  sprintf(buf, "%02d:%02d%s", h12, m, ampm);
+}
+
+void scanI2CBus() {
+  Serial.println("\n--- Scanning I2C Bus (SDA=21, SCL=22) ---");
+  int count = 0;
+  for (byte addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    byte err = Wire.endTransmission();
+    if (err == 0) {
+      Serial.print("Found I2C device at 0x");
+      if (addr < 16) Serial.print("0");
+      Serial.print(addr, HEX);
+      if (addr == 0x68) Serial.print(" (RTC DS3231 / DS1307)");
+      if (addr == 0x57 || addr == 0x50) Serial.print(" (RTC EEPROM)");
+      if (addr == 0x27 || addr == 0x3F) Serial.print(" (16x2 I2C LCD)");
+      Serial.println();
+      count++;
+    }
+  }
+  if (count == 0) Serial.println("No I2C devices found! Check wiring.");
+  Serial.println("-----------------------------------------\n");
+}
+
+void initRTCModule() {
+  // Try DS3231 first
+  if (rtc3231.begin()) {
+    rtcType = 1;
+    Serial.println("RTC Detected: DS3231");
+    if (rtc3231.lostPower()) {
+      rtc3231.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
+    return;
+  }
+  // Try DS1307 second
+  if (rtc1307.begin()) {
+    rtcType = 2;
+    Serial.println("RTC Detected: DS1307");
+    if (!rtc1307.isrunning()) {
+      rtc1307.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
+    return;
+  }
+  rtcType = 0;
+  Serial.println("RTC Hardware NOT detected on 0x68 -> Using Wi-Fi NTP / Internal Clock!");
+}
+
+bool getCurrentDateTime(int &yr, int &mo, int &dy, int &hr, int &mi, int &sc) {
+  if (rtcType == 1) {
+    DateTime now = rtc3231.now();
+    yr = now.year(); mo = now.month(); dy = now.day();
+    hr = now.hour(); mi = now.minute(); sc = now.second();
+    return true;
+  } else if (rtcType == 2) {
+    DateTime now = rtc1307.now();
+    yr = now.year(); mo = now.month(); dy = now.day();
+    hr = now.hour(); mi = now.minute(); sc = now.second();
+    return true;
+  } else {
+    // Fallback to ESP32 Internal / NTP Real-Time Clock
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 10)) {
+      yr = timeinfo.tm_year + 1900;
+      mo = timeinfo.tm_mon + 1;
+      dy = timeinfo.tm_mday;
+      hr = timeinfo.tm_hour;
+      mi = timeinfo.tm_min;
+      sc = timeinfo.tm_sec;
+      return true;
+    }
+  }
+  return false;
+}
+
+void loadSettings() {
+  prefs.begin("homesphere", true);
+  soilMinPct       = prefs.getInt("soilMin", 30);
+  soilMaxPct       = prefs.getInt("soilMax", 80);
+  petHour          = prefs.getInt("petH", 8);
+  petMin           = prefs.getInt("petM", 0);
+  petServoCycles   = prefs.getInt("petCyc", 2);
+  fishHour         = prefs.getInt("fishH", 9);
+  fishMin          = prefs.getInt("fishM", 0);
+  fishServoCycles  = prefs.getInt("fishCyc", 1);
+  pump2DurationSec = prefs.getInt("p2Sec", 5);
+  prefs.end();
+}
+
+void saveSettings() {
+  prefs.begin("homesphere", false);
+  prefs.putInt("soilMin", soilMinPct);
+  prefs.putInt("soilMax", soilMaxPct);
+  prefs.putInt("petH", petHour);
+  prefs.putInt("petM", petMin);
+  prefs.putInt("petCyc", petServoCycles);
+  prefs.putInt("fishH", fishHour);
+  prefs.putInt("fishM", fishMin);
+  prefs.putInt("fishCyc", fishServoCycles);
+  prefs.putInt("p2Sec", pump2DurationSec);
+  prefs.end();
+}
+
+void runServoCyclesRTOS(int servoId, int cycles) {
+  for (int i = 0; i < cycles; i++) {
+    if (servoId == 1) servoPet.write(180);
+    else servoFish.write(180);
+    vTaskDelay(pdMS_TO_TICKS(550));
+    
+    if (servoId == 1) servoPet.write(0);
+    else servoFish.write(0);
+    vTaskDelay(pdMS_TO_TICKS(550));
+  }
+}
+
+void startPetWater() {
+  pump2State = true;
+  setRelay(PUMP2_PIN, true);
+  pump2StopTime = millis() + (pump2DurationSec * 1000UL);
+}
+
+// ================= HTML5 + CSS3 DASHBOARD ===========
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HomeSphere AIoT Guardian (RTOS)</title>
+  <style>
+    :root {
+      --bg: #0b1320; --card: #131f33; --border: #223454;
+      --green: #30AD55; --orange: #FF9933; --blue: #38bdf8;
+      --red: #ef4444; --text: #f1f5f9; --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body { background: var(--bg); color: var(--text); padding: 16px; }
+    .container { max-width: 1050px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      background: linear-gradient(135deg, #162640, #0f192b);
+      padding: 18px 24px; border-radius: 16px; border: 1px solid var(--border);
+      margin-bottom: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.4);
+    }
+    .brand h1 { font-size: 1.5rem; color: #fff; display: flex; align-items: center; gap: 10px; }
+    .brand span { color: var(--green); }
+    .rtos-tag { font-size: 0.7rem; background: rgba(56,189,248,0.15); color: var(--blue); padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(56,189,248,0.3); }
+    .brand p { color: var(--muted); font-size: 0.85rem; margin-top: 4px; }
+    .clock-box { text-align: right; }
+    .clock-time { font-size: 1.45rem; font-weight: 700; color: var(--blue); font-variant-numeric: tabular-nums; }
+    .clock-date { font-size: 0.8rem; color: var(--muted); }
+    .fire-banner {
+      display: none; background: var(--red); color: #fff; padding: 16px 20px;
+      border-radius: 12px; margin-bottom: 20px; font-weight: 700; font-size: 1.1rem;
+      justify-content: space-between; align-items: center;
+      animation: pulseRed 0.8s infinite alternate;
+    }
+    @keyframes pulseRed { from { box-shadow: 0 0 10px #ef4444; } to { box-shadow: 0 0 30px #ef4444; transform: scale(1.01); } }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; box-shadow: 0 8px 20px rgba(0,0,0,0.25);
+    }
+    .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .card-title { font-size: 1.1rem; font-weight: 600; }
+    .badge { padding: 4px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: 700; }
+    .b-safe { background: rgba(48,173,85,0.2); color: var(--green); }
+    .b-warn { background: rgba(255,153,51,0.2); color: var(--orange); }
+    .b-danger { background: rgba(239,68,68,0.25); color: var(--red); }
+    .soil-val { font-size: 2.5rem; font-weight: 800; color: var(--green); margin: 8px 0; }
+    .progress-bg { width: 100%; height: 12px; background: #09101d; border-radius: 10px; overflow: hidden; margin-bottom: 16px; }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--orange), var(--green)); width: 0%; transition: width 0.3s; }
+    .form-row { display: flex; gap: 10px; margin-bottom: 12px; }
+    .input-group { flex: 1; }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
+    input[type="number"], input[type="time"] {
+      width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: #0b1320; color: #fff; font-size: 0.95rem;
+    }
+    .btn {
+      width: 100%; padding: 10px; border: none; border-radius: 8px; font-weight: 600;
+      cursor: pointer; transition: 0.2s; font-size: 0.9rem; margin-top: 6px;
+    }
+    .btn-green { background: var(--green); color: #fff; }
+    .btn-orange { background: var(--orange); color: #111; }
+    .btn-blue { background: var(--blue); color: #0b1320; }
+    .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .btn-outline:hover { background: #1c2d4a; }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: var(--green); color: #fff;
+      padding: 12px 20px; border-radius: 10px; font-weight: 600; display: none; z-index: 99;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <h1>🏡 <span>HomeSphere</span> AIoT <span class="rtos-tag" id="rtcBadge">RTOS</span></h1>
+      <p>Autonomous Pet Care, Smart Agriculture & Fire Safety</p>
+    </div>
+    <div class="clock-box">
+      <div class="clock-time" id="rtcTime">--:--:-- AM</div>
+      <div class="clock-date" id="rtcDate">Syncing Time...</div>
+    </div>
+  </header>
+
+  <div class="fire-banner" id="fireBanner">
+    <span>🚨 CRITICAL ALERT: FLAME DETECTED IN HOME!</span>
+    <button class="btn btn-outline" style="width:auto; background:#fff; color:#ef4444;" onclick="muteAlarm()">Mute Siren</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">🌱 01. Tree & Plant Soil</span>
+        <span class="badge b-safe" id="pump1Badge">PUMP 1: OFF</span>
+      </div>
+      <div class="soil-val"><span id="soilPct">0</span>%</div>
+      <div class="progress-bg"><div class="progress-fill" id="soilBar"></div></div>
+      <div class="form-row">
+        <div class="input-group">
+          <label>Start Pump 1 Below (%)</label>
+          <input type="number" id="soilMin" min="5" max="90" value="30">
+        </div>
+        <div class="input-group">
+          <label>Stop Pump 1 Above (%)</label>
+          <input type="number" id="soilMax" min="10" max="100" value="80">
+        </div>
+      </div>
+      <button class="btn btn-green" onclick="saveSoil()">💾 Save Soil Rules</button>
+      <button class="btn btn-outline" onclick="manualAction('pump1')">⚡ Toggle Pump 1 Now</button>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">🐾 02. Cat & Dog Care</span>
+        <span class="badge b-warn" id="pump2Badge">WATER: OFF</span>
+      </div>
+      <div class="form-row">
+        <div class="input-group">
+          <label>Daily Feed Time (12h)</label>
+          <input type="time" id="petTime" value="08:00">
+        </div>
+        <div class="input-group">
+          <label>Servo 1 Cycles (0°-180°)</label>
+          <input type="number" id="petCycles" min="1" max="10" value="2">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="input-group">
+          <label>Water Pump 2 Run (Sec)</label>
+          <input type="number" id="p2Sec" min="1" max="60" value="5">
+        </div>
+      </div>
+      <button class="btn btn-orange" onclick="savePet()">💾 Save Pet Schedule</button>
+      <div class="form-row" style="margin-top:6px;">
+        <button class="btn btn-outline" onclick="manualAction('feedPet')">🍖 Feed Now</button>
+        <button class="btn btn-outline" onclick="manualAction('waterPet')">💧 Give Water</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">🐠 03. Fish Feeder & Safety</span>
+        <span class="badge b-safe" id="fireBadge">HOME SAFE ✓</span>
+      </div>
+      <div class="form-row">
+        <div class="input-group">
+          <label>Daily Fish Time (12h)</label>
+          <input type="time" id="fishTime" value="09:00">
+        </div>
+        <div class="input-group">
+          <label>Servo 2 Cycles (0°-180°)</label>
+          <input type="number" id="fishCycles" min="1" max="10" value="1">
+        </div>
+      </div>
+      <button class="btn btn-blue" onclick="saveFish()">💾 Save Fish Schedule</button>
+      <button class="btn btn-outline" onclick="manualAction('feedFish')">🐟 Feed Fish Now</button>
+      <button class="btn btn-outline" style="margin-top:10px; font-size:0.8rem;" onclick="enableAudio()">🔊 Enable Browser Whistle Alert</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">Settings Saved!</div>
+
+<script>
+  let audioCtx = null;
+  let whistleInterval = null;
+  let isWhistling = false;
+
+  function enableAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    playWhistleTone(0.25);
+    showToast("🔊 Browser Whistle Audio Enabled!");
+  }
+
+  function playWhistleTone(duration = 0.6) {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const lfo = audioCtx.createOscillator();
+    const lfoGain = audioCtx.createGain();
+    const mainGain = audioCtx.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(2850, audioCtx.currentTime);
+    lfo.frequency.setValueAtTime(32, audioCtx.currentTime);
+    lfoGain.gain.setValueAtTime(180, audioCtx.currentTime);
+
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc.frequency);
+    mainGain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+    mainGain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+
+    osc.connect(mainGain);
+    mainGain.connect(audioCtx.destination);
+    osc.start(); lfo.start();
+    osc.stop(audioCtx.currentTime + duration); lfo.stop(audioCtx.currentTime + duration);
+  }
+
+  function startWhistleAlarm() {
+    if (isWhistling) return;
+    isWhistling = true;
+    playWhistleTone(0.6);
+    whistleInterval = setInterval(() => playWhistleTone(0.6), 850);
+  }
+
+  function stopWhistleAlarm() {
+    if (!isWhistling) return;
+    isWhistling = false;
+    clearInterval(whistleInterval);
+  }
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.innerText = msg;
+    t.style.display = 'block';
+    setTimeout(() => t.style.display = 'none', 2200);
+  }
+
+  async function loadConfig() {
+    const res = await fetch('/api/status');
+    const d = await res.json();
+    document.getElementById('soilMin').value = d.soilMin;
+    document.getElementById('soilMax').value = d.soilMax;
+    document.getElementById('petTime').value = d.petTime;
+    document.getElementById('petCycles').value = d.petCycles;
+    document.getElementById('p2Sec').value = d.p2Sec;
+    document.getElementById('fishTime').value = d.fishTime;
+    document.getElementById('fishCycles').value = d.fishCycles;
+  }
+
+  async function updateLive() {
+    try {
+      const res = await fetch('/api/status');
+      const d = await res.json();
+
+      document.getElementById('rtcTime').innerText = d.time;
+      document.getElementById('rtcDate').innerText = d.date;
+      document.getElementById('rtcBadge').innerText = d.rtcSrc;
+      document.getElementById('soilPct').innerText = d.soil;
+      document.getElementById('soilBar').style.width = d.soil + '%';
+
+      const p1 = document.getElementById('pump1Badge');
+      p1.innerText = d.pump1 ? 'PUMP 1: ON' : 'PUMP 1: OFF';
+      p1.className = d.pump1 ? 'badge b-warn' : 'badge b-safe';
+
+      const p2 = document.getElementById('pump2Badge');
+      p2.innerText = d.pump2 ? 'WATER: ON' : 'WATER: OFF';
+      p2.className = d.pump2 ? 'badge b-warn' : 'badge b-safe';
+
+      const fb = document.getElementById('fireBadge');
+      const banner = document.getElementById('fireBanner');
+      if (d.flame) {
+        fb.innerText = '🚨 FIRE ALERT!';
+        fb.className = 'badge b-danger';
+        banner.style.display = 'flex';
+        startWhistleAlarm();
+      } else {
+        fb.innerText = 'HOME SAFE ✓';
+        fb.className = 'badge b-safe';
+        banner.style.display = 'none';
+        stopWhistleAlarm();
+      }
+    } catch (e) {}
+  }
+
+  async function saveSoil() {
+    const min = document.getElementById('soilMin').value;
+    const max = document.getElementById('soilMax').value;
+    await fetch(`/api/saveSoil?min=${min}&max=${max}`);
+    showToast('✅ Soil Thresholds Saved!');
+  }
+
+  async function savePet() {
+    const t = document.getElementById('petTime').value;
+    const c = document.getElementById('petCycles').value;
+    const s = document.getElementById('p2Sec').value;
+    await fetch(`/api/savePet?time=${t}&cycles=${c}&sec=${s}`);
+    showToast('✅ Pet Schedule Saved!');
+  }
+
+  async function saveFish() {
+    const t = document.getElementById('fishTime').value;
+    const c = document.getElementById('fishCycles').value;
+    await fetch(`/api/saveFish?time=${t}&cycles=${c}`);
+    showToast('✅ Fish Schedule Saved!');
+  }
+
+  async function manualAction(cmd) {
+    await fetch(`/api/action?cmd=${cmd}`);
+    showToast('⚡ Command Sent to Core 0!');
+    updateLive();
+  }
+
+  async function muteAlarm() {
+    await fetch('/api/action?cmd=mute');
+    stopWhistleAlarm();
+    showToast('🔇 Buzzer Muted');
+  }
+
+  loadConfig();
+  setInterval(updateLive, 500);
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ================= API ROUTE HANDLERS (CORE 1) ======
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleStatus() {
+  String json = "{";
+  if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    char petTimeStr[8], fishTimeStr[8];
+    sprintf(petTimeStr, "%02d:%02d", petHour, petMin);
+    sprintf(fishTimeStr, "%02d:%02d", fishHour, fishMin);
+
+    String src = (rtcType == 1) ? "RTC: DS3231" : (rtcType == 2) ? "RTC: DS1307" : "CLOCK: NTP/SYS";
+
+    json += "\"time\":\"" + String(currentTime12Str) + "\",";
+    json += "\"date\":\"" + String(currentDateStr) + "\",";
+    json += "\"rtcSrc\":\"" + src + "\",";
+    json += "\"soil\":" + String(soilPercent) + ",";
+    json += "\"soilMin\":" + String(soilMinPct) + ",";
+    json += "\"soilMax\":" + String(soilMaxPct) + ",";
+    json += "\"pump1\":" + String(pump1State ? "true" : "false") + ",";
+    json += "\"pump2\":" + String(pump2State ? "true" : "false") + ",";
+    json += "\"flame\":" + String(flameDetected ? "true" : "false") + ",";
+    json += "\"petTime\":\"" + String(petTimeStr) + "\",";
+    json += "\"petCycles\":" + String(petServoCycles) + ",";
+    json += "\"p2Sec\":" + String(pump2DurationSec) + ",";
+    json += "\"fishTime\":\"" + String(fishTimeStr) + "\",";
+    json += "\"fishCycles\":" + String(fishServoCycles);
+    xSemaphoreGive(dataMutex);
+  }
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleSaveSoil() {
+  if (server.hasArg("min") && server.hasArg("max")) {
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      soilMinPct = constrain(server.arg("min").toInt(), 1, 95);
+      soilMaxPct = constrain(server.arg("max").toInt(), soilMinPct + 5, 100);
+      saveSettings();
+      xSemaphoreGive(dataMutex);
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleSavePet() {
+  if (server.hasArg("time") && server.hasArg("cycles") && server.hasArg("sec")) {
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      String t = server.arg("time");
+      petHour = t.substring(0, 2).toInt();
+      petMin  = t.substring(3, 5).toInt();
+      petServoCycles = constrain(server.arg("cycles").toInt(), 1, 20);
+      pump2DurationSec = constrain(server.arg("sec").toInt(), 1, 120);
+      lastPetFedDay = -1;
+      saveSettings();
+      xSemaphoreGive(dataMutex);
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleSaveFish() {
+  if (server.hasArg("time") && server.hasArg("cycles")) {
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      String t = server.arg("time");
+      fishHour = t.substring(0, 2).toInt();
+      fishMin  = t.substring(3, 5).toInt();
+      fishServoCycles = constrain(server.arg("cycles").toInt(), 1, 20);
+      lastFishFedDay = -1;
+      saveSettings();
+      xSemaphoreGive(dataMutex);
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleAction() {
+  String cmd = server.arg("cmd");
+  if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (cmd == "pump1") {
+      pump1State = !pump1State;
+      setRelay(PUMP1_PIN, pump1State);
+    } else if (cmd == "feedPet") {
+      triggerPetFeedNow = true;
+    } else if (cmd == "waterPet") {
+      triggerPetWaterNow = true;
+    } else if (cmd == "feedFish") {
+      triggerFishFeedNow = true;
+    } else if (cmd == "mute") {
+      buzzerMuted = true;
+      digitalWrite(BUZZER_PIN, LOW);
+    }
+    xSemaphoreGive(dataMutex);
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+// ================= CORE 0 TASK: REAL-TIME HARDWARE ==
+void TaskHardware(void *pvParameters) {
+  unsigned long lastRtcRetry = 0;
+
+  for (;;) {
+    int rawSoil = analogRead(SOIL_PIN);
+    int pct = constrain(map(rawSoil, soilDryVal, soilWetVal, 0, 100), 0, 100);
+
+    bool flame = (digitalRead(FLAME_PIN) == LOW);
+    if (flame) {
+      if (!buzzerMuted) {
+        digitalWrite(BUZZER_PIN, (millis() / 150) % 2);
+      }
+    } else {
+      buzzerMuted = false;
+      digitalWrite(BUZZER_PIN, LOW);
+    }
+
+    int yr = 2026, mo = 12, dy = 4, hr = 0, mi = 0, sc = 0;
+    bool timeValid = false;
+
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      // Retry detecting physical RTC every 5 seconds if not found yet
+      if (rtcType == 0 && millis() - lastRtcRetry > 5000) {
+        lastRtcRetry = millis();
+        if (rtc3231.begin()) rtcType = 1;
+        else if (rtc1307.begin()) rtcType = 2;
+      }
+      timeValid = getCurrentDateTime(yr, mo, dy, hr, mi, sc);
+      xSemaphoreGive(i2cMutex);
+    }
+
+    bool doPetFeed = false;
+    bool doFishFeed = false;
+    int pCycles = 1, fCycles = 1;
+
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      soilPercent = pct;
+      flameDetected = flame;
+
+      if (timeValid) {
+        format12HourTime(hr, mi, sc, currentTime12Str, currentTimeLcdStr);
+        sprintf(currentDateStr, "%02d/%02d/%04d", dy, mo, yr);
+      }
+
+      // Soil Auto Pump 1
+      if (soilPercent <= soilMinPct && !pump1State) {
+        pump1State = true;
+        setRelay(PUMP1_PIN, true);
+      } else if (soilPercent >= soilMaxPct && pump1State) {
+        pump1State = false;
+        setRelay(PUMP1_PIN, false);
+      }
+
+      // Manual Triggers
+      if (triggerPetWaterNow) {
+        triggerPetWaterNow = false;
+        startPetWater();
+      }
+      if (triggerPetFeedNow) {
+        triggerPetFeedNow = false;
+        doPetFeed = true;
+        pCycles = petServoCycles;
+      }
+      if (triggerFishFeedNow) {
+        triggerFishFeedNow = false;
+        doFishFeed = true;
+        fCycles = fishServoCycles;
+      }
+
+      // Scheduled Feeding
+      if (timeValid) {
+        if (hr == petHour && mi == petMin && sc == 0 && lastPetFedDay != dy) {
+          lastPetFedDay = dy;
+          doPetFeed = true;
+          pCycles = petServoCycles;
+        }
+        if (hr == fishHour && mi == fishMin && sc == 0 && lastFishFedDay != dy) {
+          lastFishFedDay = dy;
+          doFishFeed = true;
+          fCycles = fishServoCycles;
+        }
+      }
+
+      // Auto-Stop Pet Water Pump 2
+      if (pump2State && millis() >= pump2StopTime) {
+        pump2State = false;
+        setRelay(PUMP2_PIN, false);
+      }
+      xSemaphoreGive(dataMutex);
+    }
+
+    if (doPetFeed) {
+      runServoCyclesRTOS(1, pCycles);
+      startPetWater();
+    }
+    if (doFishFeed) {
+      runServoCyclesRTOS(2, fCycles);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// ================= CORE 1 TASK: WEB SERVER & LCD ====
+void TaskWebLCD(void *pvParameters) {
+  unsigned long lastLcdUpdate = 0;
+  int lcdScreen = 0;
+
+  for (;;) {
+    server.handleClient();
+
+    if (millis() - lastLcdUpdate >= 1500) {
+      lastLcdUpdate = millis();
+      
+      bool flame = false, p1 = false;
+      int soil = 0, pH = 0, pM = 0, pC = 0, fH = 0, fM = 0, fC = 0;
+      char tLcdStr[12];
+
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        flame = flameDetected;
+        p1 = pump1State;
+        soil = soilPercent;
+        pH = petHour; pM = petMin; pC = petServoCycles;
+        fH = fishHour; fM = fishMin; fC = fishServoCycles;
+        strcpy(tLcdStr, currentTimeLcdStr);
+        xSemaphoreGive(dataMutex);
+      }
+
+      if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        lcd.clear();
+        if (flame) {
+          lcd.setCursor(0, 0);
+          lcd.print("!! FIRE ALERT !!");
+          lcd.setCursor(0, 1);
+          lcd.print("CHECK HOME NOW!");
+        } else {
+          lcdScreen = (lcdScreen + 1) % 3;
+          if (lcdScreen == 0) {
+            lcd.setCursor(0, 0);
+            lcd.print(String(tLcdStr) + " SAFE");
+            lcd.setCursor(0, 1);
+            lcd.print("Soil:" + String(soil) + "% P1:" + (p1 ? "ON " : "OFF"));
+          } else if (lcdScreen == 1) {
+            char pShort[9], fShort[9], buf1[17], buf2[17];
+            format12HourShort(pH, pM, pShort);
+            format12HourShort(fH, fM, fShort);
+            sprintf(buf1, "Pet:%s %dx", pShort, pC);
+            sprintf(buf2, "Fsh:%s %dx", fShort, fC);
+            lcd.setCursor(0, 0);
+            lcd.print(buf1);
+            lcd.setCursor(0, 1);
+            lcd.print(buf2);
+          } else {
+            lcd.setCursor(0, 0);
+            lcd.print("Web Dashboard IP");
+            lcd.setCursor(0, 1);
+            lcd.print(WiFi.localIP());
+          }
+        }
+        xSemaphoreGive(i2cMutex);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// ================= SETUP ============================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  Wire.begin(21, 22);
+  Wire.setClock(100000);
+  delay(100);
+
+  scanI2CBus();     // Prints exact detected I2C addresses to Serial Monitor
+  initRTCModule();  // Auto-detects DS3231 or DS1307
+
+  dataMutex = xSemaphoreCreateMutex();
+  i2cMutex  = xSemaphoreCreateMutex();
+
+  pinMode(PUMP1_PIN, OUTPUT);
+  pinMode(PUMP2_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(FLAME_PIN, INPUT_PULLUP);
+  pinMode(SOIL_PIN, INPUT);
+
+  setRelay(PUMP1_PIN, false);
+  setRelay(PUMP2_PIN, false);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  servoPet.attach(SERVO1_PIN);
+  servoFish.attach(SERVO2_PIN);
+  servoPet.write(0);
+  servoFish.write(0);
+
+  loadSettings();
+
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print(rtcType == 1 ? "RTC: DS3231 OK" : (rtcType == 2 ? "RTC: DS1307 OK" : "Syncing WiFi..."));
+  lcd.setCursor(0, 1);
+  lcd.print("WiFi: AI");
+
+  WiFi.begin(ssid, password);
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 25) {
+    delay(500);
+    tries++;
+  }
+
+  // Sync Bangladesh Time (UTC+6) from NTP & update physical RTC if connected
+  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 3000)) {
+    ntpSynced = true;
+    DateTime ntpNow(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+                    timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+    if (rtcType == 1) rtc3231.adjust(ntpNow);
+    else if (rtcType == 2) rtc1307.adjust(ntpNow);
+    Serial.println("NTP Time Synced (UTC+6)!");
+  }
+
+  lcd.clear();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("IP Address: " + WiFi.localIP().toString());
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Connected!");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP());
+    delay(2500);
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("Offline Mode");
+    delay(1500);
+  }
+
+  server.on("/", handleRoot);
+  server.on("/api/status", handleStatus);
+  server.on("/api/saveSoil", handleSaveSoil);
+  server.on("/api/savePet", handleSavePet);
+  server.on("/api/saveFish", handleSaveFish);
+  server.on("/api/action", handleAction);
+  server.begin();
+
+  xTaskCreatePinnedToCore(TaskHardware, "HardwareTask", 4096, NULL, 2, &TaskHardwareHandle, 0);
+  xTaskCreatePinnedToCore(TaskWebLCD,   "WebLCDTask",   8192, NULL, 1, &TaskWebLCDHandle,   1);
+}
+
+void loop() {
+  vTaskDelete(NULL);
+}

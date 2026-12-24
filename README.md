@@ -1,10 +1,6 @@
 # HomeSphere AIoT Guardian
 Smart Home Safety, Automated Pet & Fish Care, and Smart Agriculture System
 
-<p align="center">
-  <img src="docs/collage.png" alt="HomeSphere AIoT Guardian Collage" width="100%" />
-</p>
-
 ## Gallery & System Views
 
 <table>

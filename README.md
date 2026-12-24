@@ -1,6 +1,7 @@
 # HomeSphere AIoT Guardian
 <img width="1448" height="1086" alt="Projecr_model_Ai_photo" src="https://github.com/user-attachments/assets/7a61b5c3-2e8a-4708-a940-0283b05f39dc" />
 <img width="784" height="613" alt="WhatsApp Image 2026-12-25 at 12 43 38 AM" src="https://github.com/user-attachments/assets/815d1556-06ee-4c57-97aa-087dbcefef73" />
+<img width="1915" height="910" alt="Fire_Alart_time" src="https://github.com/user-attachments/assets/63dcbd80-c90c-4c61-8c33-964816ba8428" />
 
 
 
@@ -11,6 +12,15 @@
 <img width="1152" height="864" alt="Gemini_Generated_Image_5bd242d7cd3ab345" src="https://github.com/user-attachments/assets/6d797dd1-ec55-455d-ad61-5c3af8eb28f9" />
 
 </p>
+
+<img width="2400" height="1792" alt="Fritzing_circuit_Diagram" src="https://github.com/user-attachments/assets/c9a2616a-eb25-4a09-a8b9-ecfe4c876047" />
+<img width="840" height="1600" alt="WhatsApp Image 2026-12-25 at 1 00 31 AM" src="https://github.com/user-attachments/assets/c2b51cbc-d999-4ae0-8c07-c5ca3b7c3ad6" />
+<img width="850" height="1601" alt="WhatsApp Image 2026-12-25 at 1 00 31 AM (2)" src="https://github.com/user-attachments/assets/c8c16fe2-b3f6-4916-b77e-ab7ab942951a" />
+<img width="824" height="1599" alt="WhatsApp Image 2026-12-25 at 1 00 31 AM (1)" src="https://github.com/user-attachments/assets/6eee16ba-1d58-4cd6-ab0b-b69a5e6aab82" />
+
+<img width="1915" height="910" alt="Fire_Alart_time" src="https://github.com/user-attachments/assets/fb2ed707-ec4c-4022-9928-a262a9825c54" />
+<img width="2400" height="1792" alt="Display_data2" src="https://github.com/user-attachments/assets/b30b67f4-e4ad-49de-8020-f66572cb0e4a" />
+
 
 
 

@@ -3,12 +3,13 @@
 <img width="784" height="613" alt="WhatsApp Image 2026-12-25 at 12 43 38 AM" src="https://github.com/user-attachments/assets/815d1556-06ee-4c57-97aa-087dbcefef73" />
 
 
-<img width="864" height="1152" alt="Gemini_Generated_Image_229c9105b43208a0" src="https://github.com/user-attachments/assets/e36a799b-5b42-4827-ba0a-1d3bda066d1b" />
-<img width="1152" height="864" alt="Gemini_Generated_Image_5ea46be95917d075" src="https://github.com/user-attachments/assets/7a6fa56c-6900-4e99-96a1-7ac60e5d0f30" />
-<img width="1152" height="864" alt="Gemini_Generated_Image_5bd242d7cd3ab345" src="https://github.com/user-attachments/assets/6d797dd1-ec55-455d-ad61-5c3af8eb28f9" />
 
 <p align="center">
   <img src="docs/collage.png" alt="HomeSphere AIoT Guardian Overview Collage" width="100%" />
+  <img width="864" height="1152" alt="Gemini_Generated_Image_229c9105b43208a0" src="https://github.com/user-attachments/assets/e36a799b-5b42-4827-ba0a-1d3bda066d1b" />
+<img width="1152" height="864" alt="Gemini_Generated_Image_5ea46be95917d075" src="https://github.com/user-attachments/assets/7a6fa56c-6900-4e99-96a1-7ac60e5d0f30" />
+<img width="1152" height="864" alt="Gemini_Generated_Image_5bd242d7cd3ab345" src="https://github.com/user-attachments/assets/6d797dd1-ec55-455d-ad61-5c3af8eb28f9" />
+
 </p>
 
 
